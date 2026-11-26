@@ -1,0 +1,23 @@
+{
+  "expo": {
+    "name": "SentinelVision",
+    "slug": "sentinel-vision",
+    "scheme": "sentinelvision",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "android": {
+      "package": "com.sentinelvision.app",
+      "usesCleartextTraffic": true
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.sentinelvision.app"
+    },
+    "plugins": [
+      "expo-status-bar",
+      "expo-web-browser",
+      "expo-secure-store"
+    ]
+  }
+}
