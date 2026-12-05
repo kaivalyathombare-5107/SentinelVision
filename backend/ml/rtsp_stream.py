@@ -31,6 +31,8 @@ class RTSPCaptureThread:
         self._frame_seq: int = 0
         self._last_frame_time: float = 0.0
         self._capture_fps: float = 0.0
+        self._fps_win_start: float = time.time()
+        self._fps_win_frames: int = 0
         self._connected: bool = False
         self._running: bool = False
         self._thread: Optional[threading.Thread] = None
@@ -41,6 +43,10 @@ class RTSPCaptureThread:
             return source
         s = str(source).strip()
         return int(s) if s.isdigit() else s
+
+    @property
+    def is_mobile_ingest(self) -> bool:
+        return isinstance(self._source, str) and self._source.lower().startswith("mobile://")
 
     @property
     def source(self) -> Union[str, int]:
@@ -112,13 +118,61 @@ class RTSPCaptureThread:
         except queue.Empty:
             return False, None
 
+    def _publish_frame(self, frame: np.ndarray) -> None:
+        """Store freshest frame in 1-slot drop-oldest queue and wake consumers."""
+        now = time.time()
+        self._fps_win_frames += 1
+        win_elapsed = now - self._fps_win_start
+        if win_elapsed >= 1.0:
+            self._capture_fps = round(self._fps_win_frames / win_elapsed, 1)
+            self._fps_win_start = now
+            self._fps_win_frames = 0
+
+        if self._frame_queue.full():
+            try:
+                self._frame_queue.get_nowait()
+            except queue.Empty:
+                pass
+        try:
+            self._frame_queue.put_nowait(frame)
+        except queue.Full:
+            pass
+
+        with self._cond:
+            self._frame = frame
+            self._frame_seq += 1
+            self._last_frame_time = now
+            self._connected = True
+            self._cond.notify_all()
+
+    def push_external_frame(self, frame: np.ndarray) -> None:
+        """Accept a decoded frame pushed from a mobile device camera over WebSocket."""
+        if not self._running or frame is None:
+            return
+        self._publish_frame(frame)
+
+    def set_disconnected(self) -> None:
+        with self._cond:
+            self._connected = False
+            self._capture_fps = 0.0
+            self._cond.notify_all()
+
     def _open_capture(self) -> cv2.VideoCapture:
-        # Force low-latency TCP options for RTSP over LAN/Wi-Fi
-        if isinstance(self._source, str) and self._source.lower().startswith("rtsp://"):
-            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
-                "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0"
-            )
-            cap = cv2.VideoCapture(self._source, cv2.CAP_FFMPEG)
+        # Force low-latency FFMPEG transport for network CCTV (RTSP/RTSPS) & mobile IP streams (HTTP/MJPEG)
+        if isinstance(self._source, str):
+            lower = self._source.lower()
+            if lower.startswith(("rtsp://", "rtsps://")):
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+                    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0"
+                )
+                cap = cv2.VideoCapture(self._source, cv2.CAP_FFMPEG)
+            elif lower.startswith(("http://", "https://", "rtmp://")):
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+                    "fflags;nobuffer|flags;low_delay|max_delay;0"
+                )
+                cap = cv2.VideoCapture(self._source, cv2.CAP_FFMPEG)
+            else:
+                cap = cv2.VideoCapture(self._source)
         else:
             cap = cv2.VideoCapture(self._source)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -127,6 +181,16 @@ class RTSPCaptureThread:
     def _capture_loop(self) -> None:
         backoff = 1.0
         while self._running:
+            if self.is_mobile_ingest:
+                # Passive ingest mode: frames arrive via push_external_frame() over /ws/camera-ingest
+                with self._cond:
+                    if self._connected and (time.time() - self._last_frame_time > 5.0):
+                        self._connected = False
+                        self._capture_fps = 0.0
+                        self._cond.notify_all()
+                time.sleep(0.5)
+                continue
+
             cap = self._open_capture()
             if not cap.isOpened():
                 self._connected = False
@@ -139,11 +203,11 @@ class RTSPCaptureThread:
 
             logger.info("Connected to camera source: %s", self._source)
             self._connected = True
+            self._fps_win_start = time.time()
+            self._fps_win_frames = 0
             backoff = 1.0
-            fps_win_start = time.time()
-            fps_win_frames = 0
 
-            while self._running:
+            while self._running and not self.is_mobile_ingest:
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     self._connected = False
@@ -151,33 +215,7 @@ class RTSPCaptureThread:
                         self._cond.notify_all()
                     logger.warning("Stream interrupted for %s. Reconnecting...", self._source)
                     break
-
-                now = time.time()
-                fps_win_frames += 1
-                win_elapsed = now - fps_win_start
-                if win_elapsed >= 1.0:
-                    measured_fps = fps_win_frames / win_elapsed
-                    self._capture_fps = round(measured_fps, 1)
-                    fps_win_start = now
-                    fps_win_frames = 0
-
-                # Update 1-slot drop-oldest queue
-                if self._frame_queue.full():
-                    try:
-                        self._frame_queue.get_nowait()
-                    except queue.Empty:
-                        pass
-                try:
-                    self._frame_queue.put_nowait(frame)
-                except queue.Full:
-                    pass
-
-                # Update shared atomic slot and wake waiting consumers immediately
-                with self._cond:
-                    self._frame = frame
-                    self._frame_seq += 1
-                    self._last_frame_time = now
-                    self._cond.notify_all()
+                self._publish_frame(frame)
 
             cap.release()
             if self._running:

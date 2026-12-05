@@ -1,22 +1,79 @@
-import React, { useState } from "react";
-import { Alert, StyleSheet, Text, TextInput, TouchableOpacity, View } from "react-native";
+import React, { useEffect, useState } from "react";
+import { Alert, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from "react-native";
+import { SurveillanceAPI } from "../services/api";
+
+interface CameraInfo {
+  camera_id: string;
+  name: string;
+  source_url: string;
+  is_active: boolean;
+}
 
 interface Props {
+  api: SurveillanceAPI;
   serverUrl: string;
   onUpdateServerUrl: (url: string) => void;
-  onSwitchCamera: (source: string) => Promise<void>;
+  onSwitchCamera: (source: string, name?: string) => Promise<void>;
+  onOpenPhoneCamera?: () => void;
   onClearData?: () => Promise<void>;
 }
 
+const CAMERA_PRESETS = [
+  {
+    key: "cctv",
+    label: "CCTV (RTSP)",
+    sample: "rtsp://admin:password@192.168.1.50:554/stream1",
+    hint: "Standard IP/CCTV NVR RTSP stream URL.",
+  },
+  {
+    key: "mobile_ip",
+    label: "Phone IP Cam",
+    sample: "http://192.168.1.25:8080/video",
+    hint: "URL from IP Webcam (Android) or IP Camera Lite (iOS) on another phone.",
+  },
+  {
+    key: "webcam",
+    label: "Server Cam",
+    sample: "0",
+    hint: "Device index 0 attached to the backend host.",
+  },
+] as const;
+
 export const SettingsScreen: React.FC<Props> = ({
+  api,
   serverUrl,
   onUpdateServerUrl,
   onSwitchCamera,
+  onOpenPhoneCamera,
   onClearData,
 }) => {
   const [urlInput, setUrlInput] = useState(serverUrl);
-  const [rtspInput, setRtspInput] = useState("0");
+  const [cameraInput, setCameraInput] = useState("");
+  const [cameraName, setCameraName] = useState("Primary Camera");
+  const [activeHint, setActiveHint] = useState<string>(CAMERA_PRESETS[0].hint);
   const [clearing, setClearing] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getCameras()
+      .then((cams) => {
+        if (!active || cams.length === 0) return;
+        const primary = cams.find((c) => c.camera_id === "cam-01") ?? cams[0];
+        if (primary?.source_url && primary.source_url !== "none") {
+          setCameraInput(primary.source_url);
+        }
+        if (primary?.name) {
+          setCameraName(primary.name);
+        }
+      })
+      .catch(() => {
+        // non-fatal if offline
+      });
+    return () => {
+      active = false;
+    };
+  }, [api]);
 
   const handleSaveServer = () => {
     if (!urlInput.trim()) return;
@@ -25,9 +82,15 @@ export const SettingsScreen: React.FC<Props> = ({
   };
 
   const handleApplyCamera = async () => {
+    const src = cameraInput.trim();
+    const name = cameraName.trim() || "Primary Camera";
+    if (!src) {
+      Alert.alert("Camera URL Required", "Enter a CCTV RTSP URL, Mobile IP Cam URL, or pick Phone Cam.");
+      return;
+    }
     try {
-      await onSwitchCamera(rtspInput.trim());
-      Alert.alert("Camera Updated", `Switched CCTV source to: ${rtspInput.trim()}`);
+      await onSwitchCamera(src, name);
+      Alert.alert("Camera Updated", `Connected "${name}" (${src})`);
     } catch {
       Alert.alert("Error", "Could not reach backend server.");
     }
@@ -60,18 +123,19 @@ export const SettingsScreen: React.FC<Props> = ({
   };
 
   return (
-    <View style={styles.container}>
+    <ScrollView style={styles.container} contentContainerStyle={{ paddingBottom: 24 }}>
       <Text style={styles.title}>Connection Settings</Text>
 
       <View style={styles.card}>
-        <Text style={styles.label}>Backend Server URL (PC / Edge Server IP)</Text>
+        <Text style={styles.label}>Backend Server URL (Cloud HTTPS or Local IP)</Text>
         <TextInput
           style={styles.input}
           value={urlInput}
           onChangeText={setUrlInput}
-          placeholder="http://192.168.1.10:8000"
+          placeholder="https://your-backend.example.com"
           placeholderTextColor="#64748B"
           autoCapitalize="none"
+          autoCorrect={false}
         />
         <TouchableOpacity style={styles.btn} onPress={handleSaveServer}>
           <Text style={styles.btnText}>Save Server URL</Text>
@@ -79,18 +143,58 @@ export const SettingsScreen: React.FC<Props> = ({
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.label}>CCTV RTSP Stream URL (or "0" for Webcam)</Text>
+        <Text style={styles.label}>Camera Source (CCTV / Mobile Camera)</Text>
+        <View style={styles.presetRow}>
+          {CAMERA_PRESETS.map((p) => (
+            <TouchableOpacity
+              key={p.key}
+              style={styles.presetBtn}
+              onPress={() => {
+                setCameraInput(p.sample);
+                setActiveHint(p.hint);
+              }}
+            >
+              <Text style={styles.presetText}>{p.label}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+        <Text style={styles.hint}>{activeHint}</Text>
+
+        <Text style={styles.label}>Camera Name</Text>
         <TextInput
           style={styles.input}
-          value={rtspInput}
-          onChangeText={setRtspInput}
+          value={cameraName}
+          onChangeText={setCameraName}
+          placeholder="Primary Camera, Front Door, Warehouse..."
+          placeholderTextColor="#64748B"
+          autoCapitalize="words"
+          autoCorrect={false}
+        />
+
+        <Text style={styles.label}>Camera URL / Device Index</Text>
+        <TextInput
+          style={styles.input}
+          value={cameraInput}
+          onChangeText={setCameraInput}
           placeholder="rtsp://user:pass@192.168.1.50:554/stream1"
           placeholderTextColor="#64748B"
           autoCapitalize="none"
+          autoCorrect={false}
         />
         <TouchableOpacity style={[styles.btn, { backgroundColor: "#00E676" }]} onPress={handleApplyCamera}>
-          <Text style={styles.btnText}>Connect CCTV Camera</Text>
+          <Text style={styles.btnText}>Connect CCTV / IP Camera</Text>
         </TouchableOpacity>
+
+        {onOpenPhoneCamera && (
+          <TouchableOpacity
+            style={[styles.btn, { backgroundColor: "#1E293B", marginTop: 10, borderWidth: 1, borderColor: "#38BDF8" }]}
+            onPress={onOpenPhoneCamera}
+          >
+            <Text style={[styles.btnText, { color: "#38BDF8" }]}>
+              Or Stream This Phone&apos;s Own Camera
+            </Text>
+          </TouchableOpacity>
+        )}
       </View>
 
       <View style={[styles.card, { borderColor: "#EF4444" }]}>
@@ -108,7 +212,7 @@ export const SettingsScreen: React.FC<Props> = ({
           </Text>
         </TouchableOpacity>
       </View>
-    </View>
+    </ScrollView>
   );
 };
 
@@ -124,6 +228,18 @@ const styles = StyleSheet.create({
     borderColor: "#232B3B",
   },
   label: { color: "#CBD5E1", fontSize: 13, fontWeight: "600", marginBottom: 8 },
+  presetRow: { flexDirection: "row", gap: 8, marginBottom: 8 },
+  presetBtn: {
+    flex: 1,
+    backgroundColor: "#0D1117",
+    borderWidth: 1,
+    borderColor: "#334155",
+    borderRadius: 8,
+    paddingVertical: 8,
+    alignItems: "center",
+  },
+  presetText: { color: "#38BDF8", fontSize: 11, fontWeight: "700" },
+  hint: { color: "#94A3B8", fontSize: 11, marginBottom: 8 },
   input: {
     backgroundColor: "#0D1117",
     color: "#FFFFFF",

@@ -8,16 +8,29 @@
     "userInterfaceStyle": "dark",
     "android": {
       "package": "com.sentinelvision.app",
-      "usesCleartextTraffic": true
+      "usesCleartextTraffic": true,
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.INTERNET"
+      ]
     },
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.sentinelvision.app"
+      "bundleIdentifier": "com.sentinelvision.app",
+      "infoPlist": {
+        "NSCameraUsageDescription": "SentinelVision uses your camera when streaming this device as a live surveillance camera."
+      }
     },
     "plugins": [
       "expo-status-bar",
       "expo-web-browser",
-      "expo-secure-store"
+      "expo-secure-store",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow SentinelVision to access your camera for mobile CCTV streaming."
+        }
+      ]
     ]
   }
 }

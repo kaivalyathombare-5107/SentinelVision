@@ -63,8 +63,10 @@ export const LiveFeedScreen: React.FC<Props> = ({ api, stats, latestEvent }) => 
           source={webViewSource}
           style={styles.webview}
           scrollEnabled={false}
-          originWhitelist={["*"]}
-          mixedContentMode="always"
+          // Security: no mixed content, no wildcard origin
+          // Backend MUST serve MJPEG over HTTPS in production
+          javaScriptEnabled={true}
+          domStorageEnabled={true}
         />
       </View>
 

@@ -129,6 +129,12 @@ export class SurveillanceAPI {
       : `${wsBase}/ws/events`;
   }
 
+  getCameraIngestWsUrl(cameraId = "cam-01"): string {
+    const wsBase = this.baseUrl.replace(/^http/, "ws");
+    const base = `${wsBase}/ws/camera-ingest?camera_id=${encodeURIComponent(cameraId)}`;
+    return this.token ? `${base}&token=${encodeURIComponent(this.token)}` : base;
+  }
+
   private authHeaders(extra?: Record<string, string>): Record<string, string> {
     const base: Record<string, string> = this.token
       ? { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" }
@@ -334,11 +340,11 @@ export class SurveillanceAPI {
     return data.cameras ?? [];
   }
 
-  async switchCameraSource(source: string, cameraId = "cam-01"): Promise<void> {
+  async switchCameraSource(source: string, cameraId = "cam-01", name?: string): Promise<void> {
     const res = await fetch(`${this.baseUrl}/api/camera/source`, {
       method: "POST",
       headers: this.authHeaders(),
-      body: JSON.stringify({ source, camera_id: cameraId }),
+      body: JSON.stringify({ source, camera_id: cameraId, name: name || "Primary Camera" }),
     });
     if (!res.ok) throw new Error("Failed to switch camera source");
     this.etagCache.clear();

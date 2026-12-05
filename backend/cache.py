@@ -9,12 +9,15 @@ Reduces Neon PostgreSQL load when many users connect concurrently:
   4. Presence Write-Behind Coalescer: absorbs 5-second face tracking pings in memory
      and drains unique visitor timestamps once every 60s for a single bulk UNNEST UPDATE.
   5. Sliding-Window Rate Limiter: protects auth and API routes under high traffic.
+  6. Login Token Bucket Rate Limiter: per-IP token bucket (5 tokens, 1/12s refill)
+     with 30-min hard lockout after 5 failed attempts.
 """
 
 import json
 import logging
 import threading
 import time
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -23,6 +26,141 @@ from cachetools import TTLCache
 from config import settings
 
 logger = logging.getLogger("cache")
+
+
+@dataclass
+class _LoginRateLimitState:
+    """State for a single IP's login rate limiting."""
+    tokens: float = 5.0  # Start with full bucket
+    last_refill: float = field(default_factory=time.monotonic)
+    failed_attempts: int = 0
+    lockout_until: float = 0.0
+
+
+class LoginRateLimiter:
+    """
+    Token bucket rate limiter for login attempts with hard lockout.
+    
+    - 5 tokens max (allows 5 attempts initially)
+    - 1 token refilled every 12 seconds (5 tokens/min sustained)
+    - After 5 FAILED attempts: 30-minute hard lockout (no tokens, no attempts)
+    - On SUCCESS: failed_attempts resets to 0, bucket continues normally
+    - Per-IP tracking via cache_store (L1 + optional Upstash Redis)
+    """
+    
+    def __init__(self, cache_store_instance: 'CacheStore'):
+        self._cache = cache_store_instance
+        self._lock = threading.Lock()
+        # Local L1 cache for ultra-fast checks (synced with cache_store)
+        self._local_state: Dict[str, _LoginRateLimitState] = {}
+    
+    def _get_state(self, ip: str) -> _LoginRateLimitState:
+        """Get or create rate limit state for an IP."""
+        with self._lock:
+            if ip not in self._local_state:
+                # Try to load from cache_store
+                cached = self._cache.get_json(f"sv:login_rl:{ip}")
+                if isinstance(cached, dict):
+                    state = _LoginRateLimitState(
+                        tokens=cached.get("tokens", 5.0),
+                        last_refill=cached.get("last_refill", time.monotonic()),
+                        failed_attempts=cached.get("failed_attempts", 0),
+                        lockout_until=cached.get("lockout_until", 0.0),
+                    )
+                else:
+                    state = _LoginRateLimitState()
+                self._local_state[ip] = state
+            return self._local_state[ip]
+    
+    def _save_state(self, ip: str, state: _LoginRateLimitState) -> None:
+        """Persist state to cache_store."""
+        self._cache.set_json(
+            f"sv:login_rl:{ip}",
+            {
+                "tokens": state.tokens,
+                "last_refill": state.last_refill,
+                "failed_attempts": state.failed_attempts,
+                "lockout_until": state.lockout_until,
+            },
+            ttl_seconds=settings.LOGIN_RATE_LIMIT_LOCKOUT_DURATION_SEC + 3600,  # Keep longer than lockout
+        )
+    
+    def _refill_tokens(self, state: _LoginRateLimitState) -> None:
+        """Refill tokens based on elapsed time."""
+        now = time.monotonic()
+        elapsed = now - state.last_refill
+        if elapsed >= settings.LOGIN_RATE_LIMIT_REFILL_INTERVAL_SEC:
+            tokens_to_add = elapsed / settings.LOGIN_RATE_LIMIT_REFILL_INTERVAL_SEC
+            state.tokens = min(settings.LOGIN_RATE_LIMIT_MAX_TOKENS, state.tokens + tokens_to_add)
+            state.last_refill = now
+    
+    def check_limit(self, ip: str) -> tuple[bool, int, int | None]:
+        """
+        Check if login attempt is allowed for this IP.
+        
+        Returns:
+            (allowed: bool, remaining_tokens: int, lockout_remaining_seconds: int | None)
+            - If allowed: (True, tokens_left, None)
+            - If rate limited: (False, 0, None) 
+            - If locked out: (False, 0, seconds_until_unlock)
+        """
+        state = self._get_state(ip)
+        now = time.monotonic()
+        
+        # Check lockout
+        if state.lockout_until > now:
+            remaining = int(state.lockout_until - now)
+            return (False, 0, remaining)
+        
+        # Refill tokens
+        self._refill_tokens(state)
+        
+        # Check if we have tokens
+        if state.tokens >= 1.0:
+            return (True, int(state.tokens), None)
+        
+        # No tokens available
+        return (False, 0, None)
+    
+    def record_failure(self, ip: str) -> None:
+        """Record a failed login attempt. Triggers lockout at threshold."""
+        state = self._get_state(ip)
+        state.failed_attempts += 1
+        state.tokens = max(0.0, state.tokens - 1.0)  # Consume a token
+        
+        if state.failed_attempts >= settings.LOGIN_RATE_LIMIT_LOCKOUT_ATTEMPTS:
+            state.lockout_until = time.monotonic() + settings.LOGIN_RATE_LIMIT_LOCKOUT_DURATION_SEC
+            state.tokens = 0.0
+            logger.warning("Login lockout triggered for IP %s (30 min)", ip)
+        
+        self._save_state(ip, state)
+    
+    def record_success(self, ip: str) -> None:
+        """Record a successful login. Resets failure counter."""
+        state = self._get_state(ip)
+        state.failed_attempts = 0
+        state.lockout_until = 0.0
+        # Don't reset tokens - let them refill naturally
+        self._save_state(ip, state)
+    
+    def get_lockout_remaining(self, ip: str) -> int:
+        """Get remaining lockout time in seconds (0 if not locked out)."""
+        state = self._get_state(ip)
+        now = time.monotonic()
+        if state.lockout_until > now:
+            return int(state.lockout_until - now)
+        return 0
+
+
+# Global login rate limiter instance (initialized after cache_store)
+login_rate_limiter: LoginRateLimiter | None = None
+
+
+def init_login_rate_limiter(cache_store_instance: 'CacheStore') -> LoginRateLimiter:
+    """Initialize the global login rate limiter."""
+    global login_rate_limiter
+    login_rate_limiter = LoginRateLimiter(cache_store_instance)
+    return login_rate_limiter
 
 
 class CacheStore:
@@ -255,3 +393,6 @@ cache_store = CacheStore(
     upstash_url=settings.UPSTASH_REDIS_REST_URL,
     upstash_token=settings.UPSTASH_REDIS_REST_TOKEN,
 )
+
+# Initialize login rate limiter after cache_store
+login_rate_limiter = init_login_rate_limiter(cache_store)

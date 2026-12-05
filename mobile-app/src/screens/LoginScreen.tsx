@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -73,39 +74,36 @@ const GoogleSignInButton: React.FC<GoogleBtnProps> = ({
 
 interface Props {
   serverUrl: string;
-  onLogin: (username: string, password: string) => Promise<void>;
   onGoogleLogin: (idToken: string) => Promise<void>;
   onNeonEmailSignUp: (neonAuthUrl: string, name: string, email: string, password: string) => Promise<void>;
   onNeonEmailSignIn: (neonAuthUrl: string, email: string, password: string) => Promise<void>;
   onUpdateServerUrl: (url: string) => void;
+  onRegistrationSuccess?: () => void; // Called after successful registration to navigate to CameraSetup
 }
 
 export const LoginScreen: React.FC<Props> = ({
   serverUrl,
-  onLogin,
   onGoogleLogin,
   onNeonEmailSignUp,
   onNeonEmailSignIn,
   onUpdateServerUrl,
+  onRegistrationSuccess,
 }) => {
   const [urlInput, setUrlInput] = useState(serverUrl);
   const [authMode, setAuthMode] = useState<"signup" | "signin">("signup");
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [emailPassword, setEmailPassword] = useState("");
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [authConfig, setAuthConfig] = useState<AuthConfig>({
     google_enabled: false,
     google_client_ids: [],
-    local_login_enabled: true,
+    local_login_enabled: false,
     neon_auth_enabled: true,
     neon_auth_url: null,
     retention_hours: 72,
   });
-  const [showLocalForm, setShowLocalForm] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -144,11 +142,17 @@ export const LoginScreen: React.FC<Props> = ({
       setError("Email and password are required.");
       return;
     }
+    if (emailPassword.length < 8) {
+      setError("Password must be at least 8 characters.");
+      return;
+    }
     onUpdateServerUrl(urlInput.trim());
     setLoading(true);
     try {
       if (authMode === "signup") {
         await onNeonEmailSignUp(neonAuthUrl, fullName.trim(), email.trim(), emailPassword);
+        // On successful registration, navigate to camera setup
+        onRegistrationSuccess?.();
       } else {
         await onNeonEmailSignIn(neonAuthUrl, email.trim(), emailPassword);
       }
@@ -172,202 +176,171 @@ export const LoginScreen: React.FC<Props> = ({
     }
   };
 
-  const handleLocalLogin = async () => {
-    setError(null);
-    if (!username.trim() || !password.trim()) {
-      setError("Username and password are required.");
-      return;
-    }
-    onUpdateServerUrl(urlInput.trim());
-    setLoading(true);
-    try {
-      await onLogin(username.trim(), password.trim());
-    } catch (err: any) {
-      setError(err?.message ?? "Login failed. Check credentials and server URL.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
   return (
     <KeyboardAvoidingView
       style={styles.container}
       behavior={Platform.OS === "ios" ? "padding" : "height"}
     >
-      <View style={styles.card}>
-        <View style={styles.logoWrap}>
-          <Text style={styles.logoEmoji}>🛡️</Text>
-          <Text style={styles.logoTitle}>SentinelVision</Text>
-          <Text style={styles.logoSub}>
-            Private 24/7 AI Surveillance · {authConfig.retention_hours}h Ephemeral Vault
-          </Text>
-        </View>
-
-        <Text style={styles.label}>Backend Server URL</Text>
-        <TextInput
-          style={styles.input}
-          value={urlInput}
-          onChangeText={setUrlInput}
-          placeholder="http://192.168.1.10:8000"
-          placeholderTextColor="#64748B"
-          autoCapitalize="none"
-          autoCorrect={false}
-        />
-
-        {/* Email & Password Sign-Up / Sign-In via Neon Auth */}
-        <View style={styles.modeTabs}>
-          <TouchableOpacity
-            style={[styles.modeTab, authMode === "signup" && styles.modeTabActive]}
-            onPress={() => {
-              setAuthMode("signup");
-              setError(null);
-            }}
-          >
-            <Text style={[styles.modeTabText, authMode === "signup" && styles.modeTabTextActive]}>
-              Email Sign Up
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.modeTab, authMode === "signin" && styles.modeTabActive]}
-            onPress={() => {
-              setAuthMode("signin");
-              setError(null);
-            }}
-          >
-            <Text style={[styles.modeTabText, authMode === "signin" && styles.modeTabTextActive]}>
-              Email Sign In
-            </Text>
-          </TouchableOpacity>
-        </View>
-
-        {authMode === "signup" && (
-          <>
-            <Text style={styles.label}>Full Name</Text>
-            <TextInput
-              style={styles.input}
-              value={fullName}
-              onChangeText={setFullName}
-              placeholder="Jane Doe"
-              placeholderTextColor="#64748B"
-              autoCapitalize="words"
-            />
-          </>
-        )}
-
-        <Text style={styles.label}>Email</Text>
-        <TextInput
-          style={styles.input}
-          value={email}
-          onChangeText={setEmail}
-          placeholder="you@example.com"
-          placeholderTextColor="#64748B"
-          autoCapitalize="none"
-          autoCorrect={false}
-          keyboardType="email-address"
-        />
-
-        <Text style={styles.label}>Password</Text>
-        <TextInput
-          style={styles.input}
-          value={emailPassword}
-          onChangeText={setEmailPassword}
-          placeholder="Minimum 8 characters"
-          placeholderTextColor="#64748B"
-          secureTextEntry
-        />
-
-        <TouchableOpacity
-          style={[styles.btn, loading && styles.btnDisabled, { marginBottom: 14 }]}
-          onPress={handleEmailAuth}
-          disabled={loading}
-        >
-          {loading ? (
-            <ActivityIndicator color="#0B0F17" />
-          ) : (
-            <Text style={styles.btnText}>
-              {authMode === "signup" ? "Create Account" : "Sign In with Email"}
-            </Text>
-          )}
-        </TouchableOpacity>
-
-        {/* Primary Google OAuth Login */}
-        {hasGoogleConfig ? (
-          <GoogleSignInButton
-            webClientId={webClientId}
-            androidClientId={androidClientId}
-            iosClientId={iosClientId}
-            disabled={loading}
-            onIdToken={handleGoogleIdToken}
-            onError={setError}
-          />
-        ) : (
-          <View style={styles.googleHintBox}>
-            <Text style={styles.googleHintTitle}>Google Sign-In Ready</Text>
-            <Text style={styles.googleHintText}>
-              Set GOOGLE_CLIENT_IDS in backend .env (or EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID) to enable one-tap Google isolation.
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={styles.card}>
+          <View style={styles.logoWrap}>
+            <Text style={styles.logoEmoji}>🛡️</Text>
+            <Text style={styles.logoTitle}>SentinelVision</Text>
+            <Text style={styles.logoSub}>
+              Private 24/7 AI Surveillance · {authConfig.retention_hours}h Ephemeral Vault
             </Text>
           </View>
-        )}
 
-        {/* Collapsible Admin Local Sign-In */}
-        {authConfig.local_login_enabled && (
-          <>
+          <Text style={styles.label}>Backend Server URL</Text>
+          <TextInput
+            style={styles.input}
+            value={urlInput}
+            onChangeText={setUrlInput}
+            placeholder="https://your-backend.example.com"
+            placeholderTextColor="#64748B"
+            autoCapitalize="none"
+            autoCorrect={false}
+            spellCheck={false}
+            autoComplete="url"
+            accessibilityLabel="Backend Server URL"
+          />
+
+          {/* Email & Password Sign-Up / Sign-In via Neon Auth */}
+          <View style={styles.modeTabs}>
             <TouchableOpacity
-              style={styles.toggleRow}
-              onPress={() => setShowLocalForm((prev) => !prev)}
+              style={[styles.modeTab, authMode === "signup" && styles.modeTabActive]}
+              onPress={() => {
+                setAuthMode("signup");
+                setError(null);
+              }}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: authMode === "signup" }}
             >
-              <Text style={styles.toggleText}>
-                {showLocalForm ? "Hide Local Operator Login ▲" : "Use Local Admin Credentials ▼"}
+              <Text style={[styles.modeTabText, authMode === "signup" && styles.modeTabTextActive]}>
+                Create Account
               </Text>
             </TouchableOpacity>
-
-            {showLocalForm && (
-              <View>
-                <Text style={styles.label}>Username</Text>
-                <TextInput
-                  style={styles.input}
-                  value={username}
-                  onChangeText={setUsername}
-                  placeholder="Admin"
-                  placeholderTextColor="#64748B"
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                />
-
-                <Text style={styles.label}>Password</Text>
-                <TextInput
-                  style={styles.input}
-                  value={password}
-                  onChangeText={setPassword}
-                  placeholder="••••••••"
-                  placeholderTextColor="#64748B"
-                  secureTextEntry
-                />
-
-                <TouchableOpacity
-                  style={[styles.btn, loading && styles.btnDisabled]}
-                  onPress={handleLocalLogin}
-                  disabled={loading}
-                >
-                  {loading ? (
-                    <ActivityIndicator color="#0B0F17" />
-                  ) : (
-                    <Text style={styles.btnText}>Sign In as Operator</Text>
-                  )}
-                </TouchableOpacity>
-              </View>
-            )}
-          </>
-        )}
-
-        {loading && !showLocalForm && (
-          <View style={{ marginTop: 12 }}>
-            <ActivityIndicator color="#38BDF8" />
+            <TouchableOpacity
+              style={[styles.modeTab, authMode === "signin" && styles.modeTabActive]}
+              onPress={() => {
+                setAuthMode("signin");
+                setError(null);
+              }}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: authMode === "signin" }}
+            >
+              <Text style={[styles.modeTabText, authMode === "signin" && styles.modeTabTextActive]}>
+                Sign In
+              </Text>
+            </TouchableOpacity>
           </View>
-        )}
 
-        {error && <Text style={styles.error}>{error}</Text>}
-      </View>
+          {authMode === "signup" && (
+            <>
+              <Text style={styles.label}>Full Name</Text>
+              <TextInput
+                style={styles.input}
+                value={fullName}
+                onChangeText={setFullName}
+                placeholder="Jane Doe"
+                placeholderTextColor="#64748B"
+                autoCapitalize="words"
+                autoComplete="name"
+                textContentType="name"
+                enterKeyHint="next"
+                accessibilityLabel="Full Name"
+              />
+            </>
+          )}
+
+          <Text style={styles.label}>Email</Text>
+          <TextInput
+            style={styles.input}
+            value={email}
+            onChangeText={setEmail}
+            placeholder="you@example.com"
+            placeholderTextColor="#64748B"
+            autoCapitalize="none"
+            autoCorrect={false}
+            spellCheck={false}
+            keyboardType="email-address"
+            autoComplete={authMode === "signup" ? "email" : "username"}
+            textContentType={authMode === "signup" ? "emailAddress" : "username"}
+            enterKeyHint="next"
+            accessibilityLabel="Email"
+          />
+
+          <Text style={styles.label}>Password</Text>
+          <TextInput
+            style={styles.input}
+            value={emailPassword}
+            onChangeText={setEmailPassword}
+            placeholder={authMode === "signup" ? "Minimum 8 characters" : "Your password"}
+            placeholderTextColor="#64748B"
+            secureTextEntry
+            autoComplete={authMode === "signup" ? "new-password" : "current-password"}
+            textContentType={authMode === "signup" ? "newPassword" : "password"}
+            enterKeyHint="done"
+            onSubmitEditing={handleEmailAuth}
+            accessibilityLabel="Password"
+          />
+
+          <TouchableOpacity
+            style={[styles.btn, loading && styles.btnDisabled, { marginBottom: 14 }]}
+            onPress={handleEmailAuth}
+            disabled={loading}
+            accessibilityRole="button"
+          >
+            {loading ? (
+              <ActivityIndicator color="#0B0F17" />
+            ) : (
+              <Text style={styles.btnText}>
+                {authMode === "signup" ? "Create Account" : "Sign In with Email"}
+              </Text>
+            )}
+          </TouchableOpacity>
+
+          {/* Primary Google OAuth Login */}
+          {hasGoogleConfig ? (
+            <GoogleSignInButton
+              webClientId={webClientId}
+              androidClientId={androidClientId}
+              iosClientId={iosClientId}
+              disabled={loading}
+              onIdToken={handleGoogleIdToken}
+              onError={setError}
+            />
+          ) : (
+            <View style={styles.googleHintBox}>
+              <Text style={styles.googleHintTitle}>Google Sign-In Ready</Text>
+              <Text style={styles.googleHintText}>
+                Set GOOGLE_CLIENT_IDS in backend .env (or EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID) to enable one-tap Google isolation.
+              </Text>
+            </View>
+          )}
+
+          {loading && !error && (
+            <View style={{ marginTop: 12 }}>
+              <ActivityIndicator color="#38BDF8" />
+            </View>
+          )}
+
+          {error && (
+            <Text
+              style={styles.error}
+              accessibilityRole="alert"
+              accessibilityLiveRegion="assertive"
+              aria-live="assertive"
+            >
+              {error}
+            </Text>
+          )}
+        </View>
+      </ScrollView>
     </KeyboardAvoidingView>
   );
 };
@@ -376,10 +349,16 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: "#0B0F17",
+  },
+  scrollContent: {
+    flexGrow: 1,
     justifyContent: "center",
     padding: 24,
   },
   card: {
+    width: "100%",
+    maxWidth: 460,
+    alignSelf: "center",
     backgroundColor: "#161B26",
     borderRadius: 20,
     padding: 24,
@@ -430,6 +409,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
+    minHeight: 48,
     backgroundColor: "#F8FAFC",
     paddingVertical: 14,
     borderRadius: 12,
@@ -465,15 +445,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 16,
   },
-  toggleRow: {
-    alignItems: "center",
-    paddingVertical: 12,
-  },
-  toggleText: {
-    color: "#94A3B8",
-    fontSize: 12,
-    fontWeight: "600",
-  },
   error: {
     color: "#EF4444",
     fontSize: 13,
@@ -481,10 +452,12 @@ const styles = StyleSheet.create({
     textAlign: "center",
   },
   btn: {
+    minHeight: 48,
     backgroundColor: "#38BDF8",
     paddingVertical: 14,
     borderRadius: 12,
     alignItems: "center",
+    justifyContent: "center",
     marginTop: 4,
   },
   btnDisabled: {

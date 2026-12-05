@@ -3,18 +3,27 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Platform, SafeAreaView, StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import * as SecureStore from "expo-secure-store";
+import { CameraSetupScreen } from "./src/screens/CameraSetupScreen";
 import { DashboardScreen } from "./src/screens/DashboardScreen";
 import { LiveFeedScreen } from "./src/screens/LiveFeedScreen";
 import { LoginScreen } from "./src/screens/LoginScreen";
+import { PhoneCameraScreen } from "./src/screens/PhoneCameraScreen";
 import { SettingsScreen } from "./src/screens/SettingsScreen";
 import { VisitorsScreen } from "./src/screens/VisitorsScreen";
 import { SurveillanceAPI } from "./src/services/api";
 import { signInWithNeonEmail, signOutAllNeonSessions, signUpWithNeonEmail } from "./src/services/neonAuth";
 import { AuthUser, DashboardStats, VisitEvent, Visitor } from "./src/types";
 
-type TabKey = "live" | "dashboard" | "visitors" | "settings";
+declare const process: { env?: Record<string, string | undefined> } | undefined;
 
-const DEFAULT_SERVER_URL = "http://10.90.159.230:8000";
+type TabKey = "live" | "camera" | "dashboard" | "visitors" | "settings";
+type AppScreen = "login" | "camera_setup" | "main" | "hydrating";
+
+// No hardcoded default - user must configure backend URL on first launch
+// Can be set via EXPO_PUBLIC_API_URL env var at build time
+const DEFAULT_SERVER_URL = (
+  process?.env?.EXPO_PUBLIC_API_URL || ""
+).replace(/\/+$/, "");
 const SESSION_STORAGE_KEY = "sentinelvision_auth_session";
 
 async function saveSession(user: AuthUser | null, serverUrl: string): Promise<void> {
@@ -56,6 +65,7 @@ export default function App() {
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [hydrating, setHydrating] = useState(true);
   const [wsConnected, setWsConnected] = useState(false);
+  const [currentScreen, setCurrentScreen] = useState<AppScreen>("hydrating");
 
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [visitors, setVisitors] = useState<Visitor[]>([]);
@@ -75,15 +85,20 @@ export default function App() {
             const freshUser = await checkApi.getMe();
             if (mounted) {
               setAuthUser(freshUser);
+              setCurrentScreen("main");
             }
           } catch (err: any) {
             if (err?.message === "UNAUTHORIZED") {
               await saveSession(null, targetUrl);
+              setCurrentScreen("login");
             } else if (mounted) {
               // Keep offline session if backend is temporarily unreachable
               setAuthUser(saved.user);
+              setCurrentScreen("main");
             }
           }
+        } else {
+          setCurrentScreen("login");
         }
       })
       .finally(() => {
@@ -104,6 +119,7 @@ export default function App() {
       const user = await api.login(username, password);
       setAuthUser(user);
       await saveSession(user, api.getBaseUrl());
+      setCurrentScreen("main");
     },
     [api]
   );
@@ -113,6 +129,7 @@ export default function App() {
       const user = await api.loginWithGoogle(idToken);
       setAuthUser(user);
       await saveSession(user, api.getBaseUrl());
+      setCurrentScreen("main");
     },
     [api]
   );
@@ -123,6 +140,8 @@ export default function App() {
       const user = await api.loginWithNeon(neonUser.jwtToken);
       setAuthUser(user);
       await saveSession(user, api.getBaseUrl());
+      // After successful registration, show camera setup screen
+      setCurrentScreen("camera_setup");
     },
     [api]
   );
@@ -133,6 +152,7 @@ export default function App() {
       const user = await api.loginWithNeon(neonUser.jwtToken);
       setAuthUser(user);
       await saveSession(user, api.getBaseUrl());
+      setCurrentScreen("main");
     },
     [api]
   );
@@ -145,6 +165,7 @@ export default function App() {
     setEvents([]);
     await signOutAllNeonSessions();
     await saveSession(null, serverUrl);
+    setCurrentScreen("login");
   }, [serverUrl]);
 
   const handleUpdateServerUrl = useCallback(
@@ -264,8 +285,8 @@ export default function App() {
     await refreshAll();
   };
 
-  const handleSwitchCamera = async (source: string) => {
-    await api.switchCameraSource(source);
+  const handleSwitchCamera = async (source: string, name?: string) => {
+    await api.switchCameraSource(source, "cam-01", name);
     await refreshAll();
   };
 
@@ -274,88 +295,123 @@ export default function App() {
     await refreshAll();
   };
 
-  if (hydrating) {
-    return (
-      <SafeAreaView style={[styles.root, { justifyContent: "center", alignItems: "center" }]}>
-        <StatusBar style="light" />
-        <ActivityIndicator size="large" color="#38BDF8" />
-      </SafeAreaView>
-    );
-  }
+  const handleCameraSetupComplete = useCallback(() => {
+    setCurrentScreen("main");
+    refreshAll();
+  }, [refreshAll]);
 
-  if (!authUser) {
+  // Render functions for each screen
+  const renderHydrating = () => (
+    <SafeAreaView style={[styles.root, { justifyContent: "center", alignItems: "center" }]}>
+      <StatusBar style="light" />
+      <ActivityIndicator size="large" color="#38BDF8" />
+    </SafeAreaView>
+  );
+
+  const renderLogin = () => (
+    <SafeAreaView style={styles.root}>
+      <StatusBar style="light" />
+      <LoginScreen
+        serverUrl={serverUrl}
+        onGoogleLogin={handleGoogleLogin}
+        onNeonEmailSignUp={handleNeonEmailSignUp}
+        onNeonEmailSignIn={handleNeonEmailSignIn}
+        onUpdateServerUrl={handleUpdateServerUrl}
+        onRegistrationSuccess={() => setCurrentScreen("camera_setup")}
+      />
+    </SafeAreaView>
+  );
+
+  const renderCameraSetup = () => {
+    if (!authUser) return renderLogin();
     return (
       <SafeAreaView style={styles.root}>
         <StatusBar style="light" />
-        <LoginScreen
-          serverUrl={serverUrl}
-          onLogin={handleLogin}
-          onGoogleLogin={handleGoogleLogin}
-          onNeonEmailSignUp={handleNeonEmailSignUp}
-          onNeonEmailSignIn={handleNeonEmailSignIn}
-          onUpdateServerUrl={handleUpdateServerUrl}
-        />
+        <CameraSetupScreen api={api} onComplete={handleCameraSetupComplete} onBack={() => setCurrentScreen("main")} />
       </SafeAreaView>
     );
-  }
+  };
 
-  const userLabel = authUser.display_name || authUser.email || authUser.username;
+  const renderMain = () => {
+    if (!authUser) return renderLogin();
+    const userLabel = authUser.display_name || authUser.email || authUser.username;
 
-  return (
-    <SafeAreaView style={styles.root}>
-      <StatusBar style="light" />
+    return (
+      <SafeAreaView style={styles.root}>
+        <StatusBar style="light" />
 
-      <View style={styles.topBar}>
-        <Text style={styles.topBarTitle}>🛡️ SentinelVision</Text>
-        <TouchableOpacity style={styles.logoutBtn} onPress={handleLogout}>
-          <Text style={styles.logoutText} numberOfLines={1}>
-            ⬤ {userLabel}  ✕
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      <View style={styles.content}>
-        {activeTab === "live" && (
-          <LiveFeedScreen api={api} stats={stats} latestEvent={events[0] ?? null} />
-        )}
-        {activeTab === "dashboard" && (
-          <DashboardScreen api={api} stats={stats} events={events} visitors={visitors} />
-        )}
-        {activeTab === "visitors" && (
-          <VisitorsScreen api={api} visitors={visitors} onRename={handleRenameVisitor} />
-        )}
-        {activeTab === "settings" && (
-          <SettingsScreen
-            serverUrl={serverUrl}
-            onUpdateServerUrl={handleUpdateServerUrl}
-            onSwitchCamera={handleSwitchCamera}
-            onClearData={handleClearData}
-          />
-        )}
-      </View>
-
-      <View style={styles.tabBar}>
-        {(
-          [
-            { key: "live", label: "Live CCTV" },
-            { key: "dashboard", label: "Analytics" },
-            { key: "visitors", label: "Visitors" },
-            { key: "settings", label: "Settings" },
-          ] as { key: TabKey; label: string }[]
-        ).map((tab) => (
-          <TouchableOpacity
-            key={tab.key}
-            style={[styles.tabItem, activeTab === tab.key && styles.tabItemActive]}
-            onPress={() => setActiveTab(tab.key)}
-          >
-            <Text style={[styles.tabText, activeTab === tab.key && styles.tabTextActive]}>
-              {tab.label}
+        <View style={styles.topBar}>
+          <Text style={styles.topBarTitle}>🛡️ SentinelVision</Text>
+          <TouchableOpacity style={styles.logoutBtn} onPress={handleLogout}>
+            <Text style={styles.logoutText} numberOfLines={1}>
+              ⬤ {userLabel}  ✕
             </Text>
           </TouchableOpacity>
-        ))}
-      </View>
-    </SafeAreaView>
-  );
+        </View>
+
+        <View style={styles.content}>
+          {activeTab === "live" && (
+            <LiveFeedScreen api={api} stats={stats} latestEvent={events[0] ?? null} />
+          )}
+          {activeTab === "camera" && <PhoneCameraScreen api={api} />}
+          {activeTab === "dashboard" && (
+            <DashboardScreen api={api} stats={stats} events={events} visitors={visitors} />
+          )}
+          {activeTab === "visitors" && (
+            <VisitorsScreen api={api} visitors={visitors} onRename={handleRenameVisitor} />
+          )}
+          {activeTab === "settings" && (
+            <SettingsScreen
+              api={api}
+              serverUrl={serverUrl}
+              onUpdateServerUrl={handleUpdateServerUrl}
+              onSwitchCamera={handleSwitchCamera}
+              onOpenPhoneCamera={() => setActiveTab("camera")}
+              onClearData={handleClearData}
+            />
+          )}
+        </View>
+
+        <View style={styles.tabBar}>
+          {(
+            [
+              { key: "live", label: "Live CCTV" },
+              { key: "camera", label: "Phone Cam" },
+              { key: "dashboard", label: "Analytics" },
+              { key: "visitors", label: "Visitors" },
+              { key: "settings", label: "Settings" },
+            ] as { key: TabKey; label: string }[]
+          ).map((tab) => (
+            <TouchableOpacity
+              key={tab.key}
+              style={[styles.tabItem, activeTab === tab.key && styles.tabItemActive]}
+              onPress={() => setActiveTab(tab.key)}
+            >
+              <Text style={[styles.tabText, activeTab === tab.key && styles.tabTextActive]}>
+                {tab.label}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      </SafeAreaView>
+    );
+  };
+
+  // Main render - single return with conditional rendering
+  if (hydrating || currentScreen === "hydrating") {
+    return renderHydrating();
+  }
+
+  switch (currentScreen) {
+    case "login":
+      return renderLogin();
+    case "camera_setup":
+      return renderCameraSetup();
+    case "main":
+      return renderMain();
+    default:
+      return renderLogin();
+  }
 }
 
 const styles = StyleSheet.create({

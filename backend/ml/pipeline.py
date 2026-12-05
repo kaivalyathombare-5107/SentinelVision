@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import math
 import os
@@ -21,6 +22,30 @@ from ml.rtsp_stream import RTSPCaptureThread
 from storage import storage
 
 logger = logging.getLogger("pipeline")
+
+
+def _verify_file_checksum(filepath: str, expected_sha256: str, label: str) -> bool:
+    """Verify file SHA256 checksum against expected value."""
+    if not expected_sha256:
+        logger.warning("No checksum configured for %s (%s); skipping verification", label, filepath)
+        return True
+    if not os.path.exists(filepath):
+        logger.error("%s not found: %s", label, filepath)
+        return False
+    try:
+        with open(filepath, "rb") as f:
+            file_hash = hashlib.sha256(f.read()).hexdigest()
+        if file_hash.lower() != expected_sha256.lower():
+            logger.error(
+                "CHECKSUM MISMATCH for %s: expected %s, got %s. Possible supply chain attack!",
+                label, expected_sha256, file_hash
+            )
+            return False
+        logger.info("Checksum verified for %s: %s", label, file_hash[:16] + "...")
+        return True
+    except Exception as exc:
+        logger.error("Failed to verify checksum for %s: %s", label, exc)
+        return False
 
 
 @dataclass
@@ -185,13 +210,20 @@ class SurveillancePipeline:
 
     @staticmethod
     def _load_yolo_model(model_name: str, imgsz: int) -> YOLO:
-        """Load ONNX-accelerated YOLO model on CPU when enabled; fallback cleanly to PyTorch .pt."""
+        """Load ONNX-accelerated YOLO model on CPU when enabled; fallback cleanly to PyTorch .pt.
+        Verifies SHA256 checksums if configured (VERIFY_MODEL_CHECKSUMS=true)."""
         backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         pt_path = (
             model_name
             if os.path.isabs(model_name) or os.path.exists(model_name)
             else os.path.join(backend_dir, model_name)
         )
+
+        # Verify .pt checksum if configured
+        if settings.VERIFY_MODEL_CHECKSUMS and settings.YOLO_PT_SHA256:
+            if not _verify_file_checksum(pt_path, settings.YOLO_PT_SHA256, "YOLO .pt model"):
+                raise RuntimeError(f"Model integrity check failed for {pt_path}. Aborting.")
+
         if settings.YOLO_USE_ONNX and not torch.cuda.is_available() and pt_path.endswith(".pt"):
             onnx_path = os.path.splitext(pt_path)[0] + ".onnx"
             if not os.path.exists(onnx_path) and os.path.exists(pt_path):
@@ -203,6 +235,10 @@ class SurveillancePipeline:
                 except Exception as exc:
                     logger.warning("ONNX export skipped (%s); falling back to PyTorch .pt.", exc)
             if os.path.exists(onnx_path):
+                # Verify .onnx checksum if configured
+                if settings.VERIFY_MODEL_CHECKSUMS and settings.YOLO_ONNX_SHA256:
+                    if not _verify_file_checksum(onnx_path, settings.YOLO_ONNX_SHA256, "YOLO .onnx model"):
+                        raise RuntimeError(f"Model integrity check failed for {onnx_path}. Aborting.")
                 logger.info("Loading ONNX-accelerated YOLO model: %s (imgsz=%d)", onnx_path, imgsz)
                 return YOLO(onnx_path, task="detect")
 

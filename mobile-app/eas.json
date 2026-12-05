@@ -1,0 +1,29 @@
+{
+  "cli": {
+    "version": ">= 12.0.0",
+    "appVersionSource": "remote"
+  },
+  "build": {
+    "development": {
+      "developmentClient": true,
+      "distribution": "internal"
+    },
+    "preview": {
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://YOUR_BACKEND_DOMAIN",
+        "EXPO_PUBLIC_NEON_AUTH_URL": "https://ep-raspy-rain-bi68vegg.neonauth.c-5.ap-southeast-1.aws.neon.tech/neondb/auth"
+      }
+    },
+    "production": {
+      "autoIncrement": true,
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://YOUR_BACKEND_DOMAIN",
+        "EXPO_PUBLIC_NEON_AUTH_URL": "https://ep-raspy-rain-bi68vegg.neonauth.c-5.ap-southeast-1.aws.neon.tech/neondb/auth"
+      }
+    }
+  }
+}

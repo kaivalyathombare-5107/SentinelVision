@@ -157,8 +157,10 @@ class NeonStorageManager:
             "s3_uri": f"s3://{self.bucket_name}/{snapshot_key}",
         }
 
-    def get_presigned_url(self, key: str, expires_in: int = 7200) -> str:
-        """Generate a presigned GET URL for an S3 object key (defaults to 2 hours)."""
+    def get_presigned_url(self, key: str, expires_in: int | None = None) -> str:
+        """Generate a presigned GET URL for an S3 object key (defaults to PRESIGNED_URL_TTL_SECONDS)."""
+        if expires_in is None:
+            expires_in = settings.PRESIGNED_URL_TTL_SECONDS
         s3 = self._get_client()
         return s3.generate_presigned_url(
             "get_object",
@@ -166,8 +168,10 @@ class NeonStorageManager:
             ExpiresIn=expires_in,
         )
 
-    def get_cached_presigned_url(self, key: str, expires_in: int = 7200) -> Optional[str]:
+    def get_cached_presigned_url(self, key: str, expires_in: int | None = None) -> Optional[str]:
         """Return a cached presigned GET URL so mobile clients fetch bytes directly from S3."""
+        if expires_in is None:
+            expires_in = settings.PRESIGNED_URL_TTL_SECONDS
         if not key or not self.endpoint_url or not self.access_key_id:
             return None
         clean_key = key.lstrip("/")

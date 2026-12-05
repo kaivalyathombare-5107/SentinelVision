@@ -1,0 +1,22 @@
+{
+  "todos": [
+    {"id": "1", "task": "Remove default secrets, fail fast on weak config (backend/config.py)", "status": "done"},
+    {"id": "2", "task": "Restrict CORS to known origins (backend/main.py)", "status": "done"},
+    {"id": "3", "task": "Enforce HTTPS + security headers (backend/main.py, backend/config.py)", "status": "done"},
+    {"id": "4", "task": "Shorten presigned URL TTL 2h->5-15min (backend/storage.py, backend/config.py)", "status": "done"},
+    {"id": "5", "task": "Consolidate neon.ts configs (delete backend/neon.ts, update root)", "status": "done"},
+    {"id": "6", "task": "Remove hardcoded backend IP (mobile-app/App.tsx)", "status": "done"},
+    {"id": "7", "task": "Fix WebView mixed content/origin whitelist (mobile-app/src/screens/LiveFeedScreen.tsx)", "status": "done"},
+    {"id": "8", "task": "Model checksum verification (backend/ml/pipeline.py, backend/config.py)", "status": "done"},
+    {"id": "9", "task": "Disable local password login default (backend/config.py, backend/main.py)", "status": "done"},
+    {"id": "10", "task": "Custom Token Bucket + 30-min Lockout Rate Limiter (backend/cache.py, backend/main.py)", "status": "done"},
+    {"id": "11", "task": "Verify .gitignore protects .env.local", "status": "done"},
+    {"id": "12", "task": "Phase 2: Login Screen - Two tabs (Sign In / Create Account)", "status": "done"},
+    {"id": "13", "task": "Phase 2: CameraSetupScreen - collect CCTV URL, name, type", "status": "done"},
+    {"id": "14", "task": "Phase 2: Backend endpoint to save camera config after registration", "status": "done"},
+    {"id": "15", "task": "Phase 2: SettingsScreen - pre-fill camera config from registration", "status": "done"},
+    {"id": "16", "task": "Phase 2: Mobile app navigation flow (Login -> CameraSetup -> Main)", "status": "done"},
+    {"id": "17", "task": "Create DEPLOYMENT_GUIDE.md with step-by-step APK build and secure connection", "status": "done"},
+    {"id": "18", "task": "Fix TypeScript compilation errors", "status": "done"}
+  ]
+}

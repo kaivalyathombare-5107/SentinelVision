@@ -15,7 +15,9 @@ Multi-Tenant Architecture with Low-Stress 72h Temporary Storage & Google Auth:
 """
 
 import asyncio
+import base64
 import logging
+import os
 import threading
 import time
 from collections import defaultdict
@@ -25,7 +27,9 @@ from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urlparse
 
 import bcrypt
+import cv2
 import jwt
+import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -34,7 +38,7 @@ from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel
 
-from cache import cache_store
+from cache import cache_store, login_rate_limiter
 from config import settings
 from database import SurveillanceDB
 from ml.pipeline import PipelineManager, SurveillancePipeline
@@ -218,6 +222,14 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def _extract_token(token: Optional[str], authorization: Optional[str]) -> Optional[str]:
+    if token:
+        return token.strip()
+    if authorization and authorization.lower().startswith("bearer "):
+        return authorization.split(" ", 1)[1].strip()
+    return None
+
+
 def _attach_media_urls(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Enrich visitor/occurrence records with cached direct presigned S3 URLs."""
     for item in items:
@@ -313,12 +325,26 @@ async def lifespan(_app: FastAPI):
         )
         admin = db.get_user_by_username(settings.ADMIN_USERNAME)
         if admin:
-            pipeline_manager.start_camera(
-                org_id=admin.get("org_id", settings.ADMIN_ORG_ID),
-                user_id=admin["id"],
-                camera_id=settings.DEFAULT_CAMERA_ID,
-                source=settings.CAMERA_SOURCE,
-            )
+            admin_org = admin.get("org_id", settings.ADMIN_ORG_ID)
+            saved_cam = db.get_camera(admin_org, settings.DEFAULT_CAMERA_ID)
+            saved_src = (saved_cam.get("source_url") if saved_cam else "") or ""
+            env_src = settings.CAMERA_SOURCE.strip()
+            env_disabled = not env_src or env_src.lower() in ("none", "off")
+            # Resume saved network streams (rtsp/http), or start local webcam only when CAMERA_SOURCE enables it
+            if saved_src.lower().startswith(("rtsp://", "rtsps://", "http://", "https://", "rtmp://")):
+                initial_src = saved_src
+            elif not env_disabled:
+                initial_src = saved_src if (saved_src and saved_src.lower() not in ("none", "off") and not saved_src.lower().startswith("mobile://")) else env_src
+            else:
+                initial_src = ""
+
+            if initial_src:
+                pipeline_manager.start_camera(
+                    org_id=admin_org,
+                    user_id=admin["id"],
+                    camera_id=settings.DEFAULT_CAMERA_ID,
+                    source=initial_src,
+                )
 
     purge_thread = threading.Thread(target=_snapshot_purge_loop, daemon=True, name="PurgeFallback")
     purge_thread.start()
@@ -335,13 +361,73 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="SentinelVision Surveillance API", version="3.0.0", lifespan=lifespan)
 
+# --- CORS: restrict to known origins in production ---
+# In development, allow localhost and Expo origins
+_allowed_origins = [
+    "http://localhost:8081",      # Expo web
+    "http://localhost:19006",     # Expo web alternative
+    "exp://127.0.0.1:8081",       # Expo Go
+    "exp://localhost:8081",       # Expo Go
+    "capacitor://localhost",      # Capacitor iOS
+    "capacitor://localhost:8081", # Capacitor Android
+    "http://10.0.2.2:8081",       # Android emulator
+]
+# Allow override via env for custom deployments
+_env_origins = os.getenv("ALLOWED_ORIGINS", "").split(",")
+_allowed_origins.extend([o.strip() for o in _env_origins if o.strip()])
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "If-None-Match", "X-Force-Fetch"],
+    expose_headers=["ETag"],
+    max_age=3600,
 )
+
+# --- Security Headers Middleware ---
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    # HSTS (only if FORCE_HTTPS)
+    if settings.FORCE_HTTPS:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains; preload"
+    # CSP - restrictive
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: https:; "
+        "font-src 'self'; "
+        "connect-src 'self' wss: https:; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
+    )
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    # Remove server header
+    response.headers.pop("Server", None)
+    return response
+
+# --- HTTPS Enforcement Middleware ---
+@app.middleware("http")
+async def https_enforcement_middleware(request: Request, call_next):
+    if settings.FORCE_HTTPS:
+        # Check X-Forwarded-Proto header (set by reverse proxy)
+        forwarded_proto = request.headers.get("X-Forwarded-Proto", "")
+        if forwarded_proto == "http":
+            # Redirect to HTTPS
+            url = request.url.replace(scheme="https")
+            return Response(status_code=301, headers={"Location": str(url)})
+        # Or check if request is not secure (for direct connections)
+        if request.url.scheme == "http" and not request.client.host in ("127.0.0.1", "localhost", "::1"):
+            url = request.url.replace(scheme="https")
+            return Response(status_code=301, headers={"Location": str(url)})
+    return await call_next(request)
 
 
 # ---------------------------------------------------------------------------
@@ -409,8 +495,16 @@ def google_login(body: GoogleLoginRequest, request: Request):
     Provisions or links an isolated user & tenant (`org_id = usr_<hex>`), ensuring
     no user can view or access another user's cameras, visitors, or snapshots.
     """
-    if not cache_store.check_rate_limit(f"gauth:{_client_ip(request)}", 30, 60):
-        raise HTTPException(status_code=429, detail="Too many login attempts. Try again shortly.")
+    ip = _client_ip(request)
+    allowed, remaining, lockout = login_rate_limiter.check_limit(ip)
+    if not allowed:
+        if lockout:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many failed attempts. Locked out for {lockout // 60} minutes.",
+                headers={"Retry-After": str(lockout)},
+            )
+        raise HTTPException(status_code=429, detail="Rate limited. Wait before retrying.")
 
     idinfo = _verify_google_id_token(body.id_token)
     user = db.upsert_google_user(
@@ -419,6 +513,7 @@ def google_login(body: GoogleLoginRequest, request: Request):
         display_name=idinfo.get("name"),
         avatar_url=idinfo.get("picture"),
     )
+    login_rate_limiter.record_success(ip)
     return _issue_user_session_response(user, auth_provider="google")
 
 
@@ -428,8 +523,16 @@ def neon_login(body: NeonLoginRequest, request: Request):
     Exchange a verified Neon Managed Better Auth JWT for a tenant-scoped
     SentinelVision session (`org_id = usr_<hex>`).
     """
-    if not cache_store.check_rate_limit(f"nauth:{_client_ip(request)}", 30, 60):
-        raise HTTPException(status_code=429, detail="Too many login attempts. Try again shortly.")
+    ip = _client_ip(request)
+    allowed, remaining, lockout = login_rate_limiter.check_limit(ip)
+    if not allowed:
+        if lockout:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many failed attempts. Locked out for {lockout // 60} minutes.",
+                headers={"Retry-After": str(lockout)},
+            )
+        raise HTTPException(status_code=429, detail="Rate limited. Wait before retrying.")
 
     claims = _verify_neon_auth_jwt(body.token)
     user = db.upsert_neon_auth_user(
@@ -438,6 +541,7 @@ def neon_login(body: NeonLoginRequest, request: Request):
         display_name=claims.get("name"),
         avatar_url=claims.get("image"),
     )
+    login_rate_limiter.record_success(ip)
     return _issue_user_session_response(user, auth_provider="neon_auth")
 
 
@@ -446,15 +550,25 @@ def login(body: LoginRequest, request: Request):
     if not settings.ALLOW_LOCAL_PASSWORD_LOGIN:
         raise HTTPException(
             status_code=403,
-            detail="Password login is disabled. Please sign in with Google.",
+            detail="Password login is disabled. Please sign in with Google or Neon Auth.",
         )
-    if not cache_store.check_rate_limit(f"login:{_client_ip(request)}", 20, 60):
-        raise HTTPException(status_code=429, detail="Too many login attempts. Try again shortly.")
+    ip = _client_ip(request)
+    allowed, remaining, lockout = login_rate_limiter.check_limit(ip)
+    if not allowed:
+        if lockout:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many failed attempts. Locked out for {lockout // 60} minutes.",
+                headers={"Retry-After": str(lockout)},
+            )
+        raise HTTPException(status_code=429, detail="Rate limited. Wait before retrying.")
 
     user = db.get_user_by_username(body.username)
     if not user or not _verify_password(body.password, user.get("password_hash")):
+        login_rate_limiter.record_failure(ip)
         raise HTTPException(status_code=401, detail="Invalid username or password.")
 
+    login_rate_limiter.record_success(ip)
     return _issue_user_session_response(user, auth_provider=user.get("auth_provider", "local"))
 
 
@@ -510,9 +624,7 @@ async def get_snapshot_file(
     Serve snapshot/thumbnail bytes only to the owning tenant (`org_id`).
     Rejects unauthenticated or cross-tenant requests with 401/403.
     """
-    raw_tok = token
-    if not raw_tok and authorization and authorization.lower().startswith("bearer "):
-        raw_tok = authorization.split(" ", 1)[1].strip()
+    raw_tok = _extract_token(token, authorization)
     if not raw_tok:
         raise HTTPException(status_code=401, detail="Authentication required for snapshot access.")
 
@@ -577,6 +689,18 @@ def switch_camera_source(
         raise HTTPException(status_code=400, detail="Camera source cannot be empty.")
 
     org_id = current_user["org_id"]
+    if src.lower() in ("none", "off", "disable"):
+        pipeline_manager.stop_camera(org_id, cam_id)
+        cam = db.upsert_camera(
+            org_id=org_id,
+            owner_user_id=current_user["id"],
+            camera_id=cam_id,
+            source_url="none",
+            name=body.name.strip() or "Primary Camera",
+        )
+        cache_store.bump_org_version(org_id)
+        return {"status": "stopped", "camera": cam}
+
     cam = db.upsert_camera(
         org_id=org_id,
         owner_user_id=current_user["id"],
@@ -773,9 +897,7 @@ async def mjpeg_stream(
     camera_id: str = "cam-01",
     authorization: Optional[str] = Header(default=None),
 ):
-    raw_tok = token
-    if not raw_tok and authorization and authorization.lower().startswith("bearer "):
-        raw_tok = authorization.split(" ", 1)[1].strip()
+    raw_tok = _extract_token(token, authorization)
     if not raw_tok:
         raise HTTPException(status_code=401, detail="Authentication token required for live stream.")
 
@@ -829,16 +951,13 @@ async def mjpeg_stream(
 
 @app.websocket("/ws/events")
 async def websocket_events(ws: WebSocket, token: Optional[str] = None):
-    if not token:
-        auth_hdr = ws.headers.get("authorization", "")
-        if auth_hdr.lower().startswith("bearer "):
-            token = auth_hdr.split(" ", 1)[1].strip()
-    if not token:
+    raw_tok = _extract_token(token, ws.headers.get("authorization"))
+    if not raw_tok:
         await ws.close(code=1008)
         return
 
     try:
-        user = _resolve_user_from_token(token)
+        user = _resolve_user_from_token(raw_tok)
     except HTTPException:
         await ws.close(code=1008)
         return
@@ -857,3 +976,69 @@ async def websocket_events(ws: WebSocket, token: Optional[str] = None):
             org_set = ws_clients_by_org.get(org_id)
             if org_set:
                 org_set.discard(ws)
+
+
+@app.websocket("/ws/camera-ingest")
+async def websocket_camera_ingest(
+    ws: WebSocket,
+    token: Optional[str] = None,
+    camera_id: str = "cam-01",
+):
+    """Stream JPEG frames directly from a mobile phone camera into the tenant's AI pipeline."""
+    raw_tok = _extract_token(token, ws.headers.get("authorization"))
+    if not raw_tok:
+        await ws.close(code=1008)
+        return
+
+    try:
+        user = _resolve_user_from_token(raw_tok)
+    except HTTPException:
+        await ws.close(code=1008)
+        return
+
+    org_id = user["org_id"]
+    clean_cam_id = camera_id.strip() or "cam-01"
+    mobile_src = f"mobile://{clean_cam_id}"
+
+    db.upsert_camera(
+        org_id=org_id,
+        owner_user_id=user["id"],
+        camera_id=clean_cam_id,
+        source_url=mobile_src,
+        name="Mobile Camera",
+    )
+    pipe = pipeline_manager.start_camera(
+        org_id=org_id,
+        user_id=user["id"],
+        camera_id=clean_cam_id,
+        source=mobile_src,
+    )
+    cache_store.bump_org_version(org_id)
+    await ws.accept()
+    logger.info("Mobile camera ingest connected for org=%s cam=%s.", org_id, clean_cam_id)
+
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            raw_bytes: Optional[bytes] = msg.get("bytes")
+            if raw_bytes is None and msg.get("text"):
+                txt = msg["text"].strip()
+                if txt.startswith("data:image/") and "," in txt:
+                    txt = txt.split(",", 1)[1]
+                try:
+                    raw_bytes = base64.b64decode(txt)
+                except Exception:
+                    continue
+            if not raw_bytes:
+                continue
+            arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is not None:
+                pipe.stream.push_external_frame(frame)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        pipe.stream.set_disconnected()
+        logger.info("Mobile camera ingest disconnected for org=%s cam=%s.", org_id, clean_cam_id)

@@ -14,6 +14,25 @@ if _ROOT_ENV_LOCAL.exists():
     load_dotenv(_ROOT_ENV_LOCAL, override=False)
 
 
+def _require_env(key: str, default: str | None = None) -> str:
+    """Get required env var; raise if missing and no default."""
+    val = os.getenv(key, default)
+    if val is None or val == "":
+        raise RuntimeError(f"Missing required environment variable: {key}")
+    return val
+
+
+def _require_secret(key: str, forbidden_defaults: list[str]) -> str:
+    """Get secret env var; raise if missing or using a known weak default."""
+    val = _require_env(key)
+    if val in forbidden_defaults:
+        raise RuntimeError(
+            f"Insecure default detected for {key}. "
+            f"Generate a strong value (e.g., `openssl rand -base64 48`) and set in .env.local"
+        )
+    return val
+
+
 class Settings:
     # ---- Camera / AI ----
     CAMERA_SOURCE: str = os.getenv("CAMERA_SOURCE", "0")
@@ -24,6 +43,14 @@ class Settings:
     INFERENCE_INTERVAL_FRAMES: int = int(os.getenv("INFERENCE_INTERVAL_FRAMES", "2"))
     TORCH_NUM_THREADS: int = int(os.getenv("TORCH_NUM_THREADS", "4"))
     FACE_DET_SIZE: int = int(os.getenv("FACE_DET_SIZE", "320"))
+
+    # ---- Model Integrity Verification ----
+    # SHA256 checksums for model files (set via env or compute on first run)
+    # Generate with: sha256sum yolo26n.pt yolo26n.onnx
+    YOLO_PT_SHA256: str = os.getenv("YOLO_PT_SHA256", "")
+    YOLO_ONNX_SHA256: str = os.getenv("YOLO_ONNX_SHA256", "")
+    INSIGHTFACE_MODEL_SHA256: str = os.getenv("INSIGHTFACE_MODEL_SHA256", "")
+    VERIFY_MODEL_CHECKSUMS: bool = os.getenv("VERIFY_MODEL_CHECKSUMS", "true").lower() in ("1", "true", "yes")
 
     # ---- Live Video Stream Optimization ----
     STREAM_MAX_WIDTH: int = int(os.getenv("STREAM_MAX_WIDTH", "720"))
@@ -41,33 +68,34 @@ class Settings:
     ACTIVE_TRACK_TIMEOUT: float = float(os.getenv("ACTIVE_TRACK_TIMEOUT", "6.0"))
 
     # ---- Database ----
-    # Neon Postgres DSN.  Read from DATABASE_URL (set by `neon deploy`)
-    # or fall back to DATABASE_URL in .env.
-    DATABASE_URL: str = os.getenv("DATABASE_URL", "")
+    DATABASE_URL: str = _require_env("DATABASE_URL")
     DATABASE_URL_UNPOOLED: str = os.getenv("DATABASE_URL_UNPOOLED", "")
 
     # ---- Auth / JWT / Google OAuth ----
-    SECRET_KEY: str = os.getenv("SECRET_KEY", "CHANGE_ME_BEFORE_PRODUCTION_32chars+")
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))  # 24 h
+    SECRET_KEY: str = _require_secret(
+        "SECRET_KEY",
+        forbidden_defaults=["CHANGE_ME_BEFORE_PRODUCTION_32chars+", "changeme", "secret", "dev"]
+    )
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))
     GOOGLE_CLIENT_IDS: tuple[str, ...] = tuple(
         cid.strip()
         for cid in os.getenv("GOOGLE_CLIENT_IDS", os.getenv("GOOGLE_CLIENT_ID", "")).split(",")
         if cid.strip()
     )
     ALLOW_LOCAL_PASSWORD_LOGIN: bool = (
-        os.getenv("ALLOW_LOCAL_PASSWORD_LOGIN", "true").lower() in ("1", "true", "yes")
+        os.getenv("ALLOW_LOCAL_PASSWORD_LOGIN", "false").lower() in ("1", "true", "yes")
     )
     NEON_AUTH_BASE_URL: str = os.getenv("NEON_AUTH_BASE_URL", "").rstrip("/")
     NEON_AUTH_JWKS_URL: str = os.getenv("NEON_AUTH_JWKS_URL", "")
 
-    # ---- Caching & Write Coalescing (Reduce DB Stress) ----
+    # ---- Caching & Write Coalescing ----
     UPSTASH_REDIS_REST_URL: str = os.getenv("UPSTASH_REDIS_REST_URL", "").rstrip("/")
     UPSTASH_REDIS_REST_TOKEN: str = os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
     CACHE_TTL_USER: int = int(os.getenv("CACHE_TTL_USER", "60"))
     CACHE_TTL_STATS: int = int(os.getenv("CACHE_TTL_STATS", "15"))
     CACHE_TTL_VISITORS: int = int(os.getenv("CACHE_TTL_VISITORS", "30"))
     CACHE_TTL_OCCURRENCES: int = int(os.getenv("CACHE_TTL_OCCURRENCES", "20"))
-    CACHE_TTL_PRESIGN: int = int(os.getenv("CACHE_TTL_PRESIGN", "3600"))
+    CACHE_TTL_PRESIGN: int = int(os.getenv("CACHE_TTL_PRESIGN", "900"))  # 15 min (was 3600)
     PRESENCE_FLUSH_INTERVAL_SECONDS: int = int(os.getenv("PRESENCE_FLUSH_INTERVAL_SECONDS", "60"))
     STRICT_72H_PARTITION_PURGE: bool = (
         os.getenv("STRICT_72H_PARTITION_PURGE", "true").lower() in ("1", "true", "yes")
@@ -78,21 +106,36 @@ class Settings:
     DEFAULT_CAMERA_ID: str = os.getenv("DEFAULT_CAMERA_ID", "cam-01")
 
     # ---- Neon Object Storage (S3-compatible) ----
-    AWS_ACCESS_KEY_ID: str = os.getenv("AWS_ACCESS_KEY_ID", "")
-    AWS_SECRET_ACCESS_KEY: str = os.getenv("AWS_SECRET_ACCESS_KEY", "")
+    AWS_ACCESS_KEY_ID: str = _require_env("AWS_ACCESS_KEY_ID")
+    AWS_SECRET_ACCESS_KEY: str = _require_secret(
+        "AWS_SECRET_ACCESS_KEY",
+        forbidden_defaults=["changeme", "secret", "dev", "test"]
+    )
     AWS_ENDPOINT_URL_S3: str = os.getenv("AWS_ENDPOINT_URL_S3", "")
     AWS_REGION: str = os.getenv("AWS_REGION", "ap-southeast-1")
     S3_BUCKET_NAME: str = os.getenv("S3_BUCKET_NAME", "assets")
 
     # ---- Snapshots & Retention ----
-    # Images are stored in Object Storage; metadata in PostgreSQL.
-    # Snapshots older than SNAPSHOT_RETENTION_HOURS are purged from S3 & marked deleted in DB.
     SNAPSHOT_RETENTION_HOURS: int = int(os.getenv("SNAPSHOT_RETENTION_HOURS", "72"))
+    PRESIGNED_URL_TTL_SECONDS: int = int(os.getenv("PRESIGNED_URL_TTL_SECONDS", "900"))  # 15 min
 
-    # ---- Admin bootstrap ----
+    # ---- Admin bootstrap (only used if ALLOW_LOCAL_PASSWORD_LOGIN=true) ----
     ADMIN_USERNAME: str = os.getenv("ADMIN_USERNAME", "Admin")
-    ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "Admin@123")
+    ADMIN_PASSWORD: str = _require_secret(
+        "ADMIN_PASSWORD",
+        forbidden_defaults=["Admin@123", "admin", "password", "changeme"]
+    ) if os.getenv("ALLOW_LOCAL_PASSWORD_LOGIN", "false").lower() in ("1", "true", "yes") else ""
     ADMIN_ORG_ID: str = os.getenv("ADMIN_ORG_ID", "org_default")
+
+    # ---- Security / Rate Limiting ----
+    LOGIN_RATE_LIMIT_MAX_TOKENS: int = int(os.getenv("LOGIN_RATE_LIMIT_MAX_TOKENS", "5"))
+    LOGIN_RATE_LIMIT_REFILL_INTERVAL_SEC: int = int(os.getenv("LOGIN_RATE_LIMIT_REFILL_INTERVAL_SEC", "12"))
+    LOGIN_RATE_LIMIT_LOCKOUT_ATTEMPTS: int = int(os.getenv("LOGIN_RATE_LIMIT_LOCKOUT_ATTEMPTS", "5"))
+    LOGIN_RATE_LIMIT_LOCKOUT_DURATION_SEC: int = int(os.getenv("LOGIN_RATE_LIMIT_LOCKOUT_DURATION_SEC", "1800"))  # 30 min
+
+    # ---- HTTPS Enforcement ----
+    FORCE_HTTPS: bool = os.getenv("FORCE_HTTPS", "false").lower() in ("1", "true", "yes")
+    TRUSTED_PROXIES: int = int(os.getenv("TRUSTED_PROXIES", "1"))
 
 
 settings = Settings()
