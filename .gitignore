@@ -1,3 +1,5 @@
 .neon
 node_modules/
 .env.local
+DEPLOYMENT_GUIDE.md
+SECURITY_AUDIT_REPORT.md
