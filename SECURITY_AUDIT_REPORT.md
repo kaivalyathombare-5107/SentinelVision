@@ -313,11 +313,3 @@ SentinelVision is a well-architected prototype with strong multi-tenant isolatio
 | `src/auth.ts` | Shared Neon Auth client (Node/vanilla) |
 
 ---
-
-## Sign-Off
-
-**Auditor:** AI Assistant  
-**Date:** 2026-12-03  
-**Next Review:** After P0/P1 remediation (recommended within 2 weeks)
-
-> This audit covers the codebase as of the current commit. Re-audit after significant changes to auth, storage, or ML pipeline.
